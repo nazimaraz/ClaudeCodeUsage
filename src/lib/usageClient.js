@@ -136,11 +136,14 @@ export async function claudeCodeCredentialsAvailable(configDir = defaultConfigDi
 }
 
 export class UsageError extends Error {
-    constructor(message, {status = 0, body = ''} = {}) {
+    // retryAfter is the response's Retry-After in seconds (0: none, or not a
+    // number of seconds), which a 429 may carry.
+    constructor(message, {status = 0, body = '', retryAfter = 0} = {}) {
         super(message);
         this.name = 'UsageError';
         this.status = status;
         this.body = body;
+        this.retryAfter = retryAfter;
     }
 
     // The API's own explanation, when the body is the usual
@@ -254,7 +257,8 @@ export class UsageClient {
                     const status = msg.status_code;
                     const text = bytes ? decoder.decode(bytes.get_data()) : '';
                     if (status < 200 || status >= 300) {
-                        reject(new UsageError(`HTTP ${status} from ${url}`, {status, body: text}));
+                        const retryAfter = Number(msg.get_response_headers().get_one('retry-after')) || 0;
+                        reject(new UsageError(`HTTP ${status} from ${url}`, {status, body: text, retryAfter}));
                         return;
                     }
                     resolve(text ? JSON.parse(text) : {});

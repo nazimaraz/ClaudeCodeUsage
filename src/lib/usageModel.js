@@ -428,3 +428,51 @@ export function usageFileProblem(usage, {now = Date.now(), modifiedAt = null, ma
         return 'Usage file holds no usage windows yet';
     return null;
 }
+
+// How long a profile waits after a 429 before it asks the API again. The
+// usage endpoint rate-limits clients other than Claude Code hard, and asking
+// again at the usual pace keeps the limit full, so each 429 in a row doubles
+// the wait, from RATE_LIMIT_MIN_MS up to RATE_LIMIT_MAX_MS. A Retry-After the
+// API sends (in seconds) wins when it asks for longer.
+export const RATE_LIMIT_MIN_MS = 2 * 60 * 1000;
+export const RATE_LIMIT_MAX_MS = 30 * 60 * 1000;
+
+export function nextBackoffMs(prevMs, retryAfterSeconds = 0) {
+    const doubled = prevMs > 0 ? prevMs * 2 : RATE_LIMIT_MIN_MS;
+    const wait = Math.min(Math.max(doubled, RATE_LIMIT_MIN_MS), RATE_LIMIT_MAX_MS);
+    const asked = Number(retryAfterSeconds) > 0 ? Number(retryAfterSeconds) * 1000 : 0;
+    return Math.max(wait, Math.min(asked, RATE_LIMIT_MAX_MS));
+}
+
+// The parts of the profile response the popup reads, which is all that is
+// kept on disk between sessions (no e-mail address or ids).
+export function profileSnapshot(profile) {
+    if (!profile?.account)
+        return null;
+    const a = profile.account;
+    const o = profile.organization ?? {};
+    return {
+        account: {
+            display_name: a.display_name ?? null,
+            full_name: a.full_name ?? null,
+            has_claude_max: Boolean(a.has_claude_max),
+            has_claude_pro: Boolean(a.has_claude_pro),
+        },
+        application: profile.application?.name ? {name: profile.application.name} : null,
+        organization: {
+            organization_type: o.organization_type ?? null,
+            rate_limit_tier: o.rate_limit_tier ?? null,
+            subscription_status: o.subscription_status ?? null,
+        },
+    };
+}
+
+// Windows from usage that may be old (kept from an earlier session, or held
+// through a 429): one whose reset has passed no longer says anything about
+// the share used, so it reads as unknown instead of its old percentage.
+export function expirePassedWindows(windows, now = Date.now()) {
+    return windows.map(w => {
+        const t = Date.parse(w.resetsAt ?? '');
+        return !Number.isNaN(t) && t <= now ? {...w, utilization: null, apiLevel: 'ok'} : w;
+    });
+}

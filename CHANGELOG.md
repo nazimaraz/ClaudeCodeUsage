@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Fixed
+- After a log-in the popup could show only "Rate limited by Claude; will retry shortly." and never recover. The usage API rate-limits clients other than Claude Code hard (HTTP 429), and the extension kept asking at the same pace, which kept the limit full; Refresh asked again too. Now each 429 in a row doubles the wait before the next try, from 2 to 30 minutes (longer if the API's `Retry-After` asks for it), and Refresh does not ask during that wait. The popup says when the next try is.
+- Usage held through a 429 was shown as if it were fresh: the footer read "Updated" with the current time. The footer now gives the time the usage was fetched, and the popup says that the usage is old and when the next try is.
+
+### Added
+- The last usage each profile fetched is kept on disk (`~/.cache/claude-usage/last-usage/`, owner-only, with no e-mail address), so after a log-in the popup shows it at once instead of nothing, and keeps showing it if the first fetch is rate-limited. A window whose reset has passed since then shows no percentage.
+
 ## 1.7.0 - 2026-12-03
 
 Thanks to @ToS0 for reading usage from a local file per profile (#36).

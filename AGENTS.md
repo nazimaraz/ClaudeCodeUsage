@@ -48,6 +48,22 @@ the LICENSE, `build.sh`, `tools/`) is repo tooling that stays out of the bundle.
     reads `!`, so set `lastResult` before calling it. The tick
     (`_scheduleCountdown`, 30s, or 1s under 90s to a reset) fetches nothing;
     popup meters are only re-applied while the menu is open.
+  - Rate limits: the usage endpoint rate-limits non-Claude-Code clients
+    hard. A 429 sets `ProfileView._rateLimitedUntil` from `nextBackoffMs()`
+    (usageModel.js: doubling, 2 to 30 minutes, at least the `Retry-After`,
+    which `UsageError.retryAfter` carries), and `refresh()` asks nothing
+    until then, Refresh included. With usage on screen it stays, under a
+    muted note (`_renderRateLimitNote()`) giving its age and the next try;
+    without, the error line says the same. Do not set a Claude Code
+    User-Agent to get around the limit.
+  - Cache: every successful fetch is saved by `lib/usageCache.js` to
+    `~/.cache/claude-usage/last-usage/<profile id>.json` (0600; the profile
+    response cut down by `profileSnapshot()`), and `ProfileView.loadCached()`
+    shows it at startup unless a fetch or a sign-out got there first.
+    Profiles with a `usageFile` skip it. `_fetchedAt` is when the usage on
+    screen was fetched, and the footer's "Updated" shows the oldest one, not
+    the time of the last attempt. `expirePassedWindows()` blanks windows of
+    old usage whose reset has passed.
   - Tier icons are `src/icons/tier-<name>-symbolic.svg` (the `-symbolic`
     suffix makes the shell recolor them; every path becomes the foreground
     color, and the second tone is `opacity`, so use fills only, no strokes
@@ -208,6 +224,9 @@ the LICENSE, `build.sh`, `tools/`) is repo tooling that stays out of the bundle.
   it has its own, and names it in its reset tooltip (`followed()`). Imports Gtk, so it is for prefs.js only:
   never import it from extension.js. No shell imports, so
   `tools/test-uiStylePage.js` drives the real page under plain `gjs`.
+- `src/lib/usageCache.js` — the per-profile on-disk copy of the last usage
+  fetched (`loadUsageCache` / `saveUsageCache`, async GIO only). No shell
+  imports.
 - `src/lib/oauth.js` — shared OAuth/API constants (client id, endpoints,
   scopes, headers) and text codecs, imported by both `usageClient.js` and
   `prefs.js` so the values are defined once. No shell imports.

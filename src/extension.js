@@ -19,8 +19,9 @@ import {loadProfiles, ensureProfiles} from './lib/profiles.js';
 import {signInReminder} from './lib/tokenStore.js';
 import {
     normalizeWindows, normalizeSpend, selectPanelWindows, groupPanelWindows, windowTag, tierIconName,
-    migratePanelWindows, shownPercent, pacePercent, shownPace,
+    migratePanelWindows, shownPercent, pacePercent, shownPace, nextBackoffMs, expirePassedWindows,
 } from './lib/usageModel.js';
+import {loadUsageCache, saveUsageCache} from './lib/usageCache.js';
 import {uiStyle, loadOverrides, boldNumbersMarkup, hoverShade, formatColor} from './lib/uiStyle.js';
 
 const USAGE_SETTINGS_URL = 'https://claude.ai/settings/usage';
@@ -227,6 +228,16 @@ function profileChip(label) {
 // When a sign-in ends, in local time: "Sun 13 Dec, 09:53".
 function signInEndText(ms) {
     return GLib.DateTime.new_from_unix_local(Math.floor(ms / 1000)).format('%a %-d %b, %H:%M');
+}
+
+// A moment as a clock time, with the day in front when it is not today:
+// "14:05", or "Sat 12 Dec, 14:05". withSeconds adds them to the clock.
+function clockText(ms, withSeconds = false) {
+    const t = GLib.DateTime.new_from_unix_local(Math.floor(ms / 1000));
+    const clock = withSeconds ? '%H:%M:%S' : '%H:%M';
+    const today = GLib.DateTime.new_now_local();
+    const sameDay = t.get_year() === today.get_year() && t.get_day_of_year() === today.get_day_of_year();
+    return t.format(sameDay ? clock : `%a %-d %b, ${clock}`);
 }
 
 function relativeReset(iso) {
@@ -922,6 +933,19 @@ class ProfileView {
             settings, allowSharedToken, profileId: profile.id,
         });
         this._lastUsage = null;
+        // The last profile response, kept for the on-disk cache when a later
+        // profile fetch fails.
+        this._lastProfile = null;
+        // When the usage on screen was fetched (ms; 0: none yet). It can be
+        // old: kept from an earlier session, or held through a 429.
+        this._fetchedAt = 0;
+        // After a 429 this profile asks nothing until _rateLimitedUntil (ms),
+        // and _backoffMs, the wait just used, doubles with each 429 in a row
+        // (see nextBackoffMs). A success clears both.
+        this._rateLimitedUntil = 0;
+        this._backoffMs = 0;
+        // Guards the on-disk cache's reads and writes; destroy() cancels it.
+        this._cacheCancellable = new Gio.Cancellable();
         // Outcome of this profile's last refresh ('ok' | 'error' | 'signed-out'),
         // read by the indicator for the shared "Updated …" line.
         this.lastResult = null;
@@ -1146,9 +1170,34 @@ class ProfileView {
         }
     }
 
+    // When the usage on screen was fetched (ms), 0 with none.
+    get fetchedAt() {
+        return this._fetchedAt;
+    }
+
+    // Shows the usage this profile last saved to disk, from an earlier session,
+    // until (or unless) a fetch brings newer numbers. Never rejects.
+    async loadCached() {
+        const cancellable = this._cacheCancellable;
+        if (!cancellable || this.profile.usageFile)
+            return;
+        const cached = await loadUsageCache(this.profile.id, cancellable);
+        if (!cached || cancellable.is_cancelled())
+            return;
+        // A fetch, or a sign-out, got there first.
+        if (this._lastUsage || this.lastResult === 'signed-out')
+            return;
+        this._lastProfile = cached.profile;
+        this._render(cached.usage, cached.profile, cached.fetchedAt);
+    }
+
     // Fetches usage + profile for this account only; never rejects (errors are
     // reported through renderError). Caller drives concurrency across profiles.
     async refresh(cancellable) {
+        // Still waiting out a 429: asking again now would only keep the limit
+        // full. The popup already says when the next try is.
+        if (Date.now() < this._rateLimitedUntil)
+            return;
         const [usageRes, profileRes] = await Promise.allSettled([
             this._client.fetchUsage(cancellable),
             this._client.fetchProfile(cancellable),
@@ -1161,12 +1210,25 @@ class ProfileView {
         }
         if (profileRes.status === 'rejected')
             logError(profileRes.reason, `claude-usage: profile fetch failed for "${this.profile.label}" (non-fatal)`);
-        this._render(usageRes.value, profileRes.status === 'fulfilled' ? profileRes.value : null);
+        this._rateLimitedUntil = 0;
+        this._backoffMs = 0;
+        const profile = profileRes.status === 'fulfilled' ? profileRes.value : null;
+        if (profile?.account)
+            this._lastProfile = profile;
+        const fetchedAt = Date.now();
+        this._render(usageRes.value, profile, fetchedAt);
+        if (!this.profile.usageFile) {
+            saveUsageCache(this.profile.id,
+                {usage: usageRes.value, profile: this._lastProfile, fetchedAt}, this._cacheCancellable);
+        }
     }
 
-    _render(usage, profile) {
+    // fetchedAt: when usage was fetched (ms), which is in the past for usage
+    // from the on-disk cache.
+    _render(usage, profile, fetchedAt) {
         this._error.visible = false;
         this._lastUsage = usage;
+        this._fetchedAt = fetchedAt;
 
         if (profile?.account) {
             const sub = profile.application?.name ?? 'Claude';
@@ -1188,7 +1250,8 @@ class ProfileView {
         // Build the meter list from the normalised windows. The model prefers
         // the API's self-describing limits[] array (which now carries per-model
         // windows like Fable) and falls back to the legacy flat keys.
-        this._windows = normalizeWindows(usage);
+        // Old usage (from the cache) can hold windows that have reset since.
+        this._windows = expirePassedWindows(normalizeWindows(usage));
         this._meterBindings = [];
         const seen = new Set();
         for (const w of this._windows) {
@@ -1222,6 +1285,18 @@ class ProfileView {
         // Before renderPanel: it keeps the '!' for as long as this says 'error'.
         this.lastResult = 'ok';
         this.renderPanel();
+        // Cached usage that arrives while a 429 is being waited out.
+        if (Date.now() < this._rateLimitedUntil)
+            this._renderRateLimitNote();
+    }
+
+    // Under a 429 with usage still on screen: a muted line saying how old that
+    // usage is and when the next try is, so it is not taken for fresh numbers.
+    _renderRateLimitNote() {
+        this._error.text = `Rate limited by Claude. Showing usage from ${clockText(this._fetchedAt)}; ` +
+            `next try after ${clockText(this._rateLimitedUntil)}.`;
+        this._setLineState(this._error, 'error', 'dim');
+        this._error.visible = true;
     }
 
     // Says when this profile's Connect sign-in stops working, during its last
@@ -1471,11 +1546,19 @@ class ProfileView {
             this._renderSignedOut(e);
             return;
         }
-        // A 429 is transient (we polled a touch too soon). If we already have
-        // usage on screen, keep showing it instead of flashing an error.
-        if (e instanceof UsageError && e.status === 429 && this._lastUsage) {
-            logError(e, `claude-usage: rate limited for "${this.profile.label}", keeping last data`);
-            return;
+        // A 429: wait longer before each next try (refresh() skips until
+        // then). With usage on screen, keep showing it, marked as old,
+        // instead of an error.
+        const rateLimited = e instanceof UsageError && e.status === 429;
+        if (rateLimited) {
+            this._backoffMs = nextBackoffMs(this._backoffMs, e.retryAfter);
+            this._rateLimitedUntil = Date.now() + this._backoffMs;
+            console.warn(`claude-usage: rate limited for "${this.profile.label}", ` +
+                `next try in ${Math.round(this._backoffMs / 1000)}s`);
+            if (this._lastUsage) {
+                this._renderRateLimitNote();
+                return;
+            }
         }
         this.lastResult = 'error';
         this.renderPanel();
@@ -1493,14 +1576,15 @@ class ProfileView {
             // profile fetch above can still show a stale plan/tier). Prefer
             // the API's own wording since it may name the actual cause.
             msg = e.apiMessage() || 'No active Claude subscription for this account.';
-        else if (e instanceof UsageError && e.status === 429)
-            msg = 'Rate limited by Claude; will retry shortly.';
+        else if (rateLimited)
+            msg = `Rate limited by Claude; next try after ${clockText(this._rateLimitedUntil)}.`;
         else
             msg = e.message || 'Could not reach Claude';
         this._error.text = msg;
         this._setLineState(this._error, 'error', null);
         this._error.visible = true;
-        logError(e, `claude-usage: refresh failed for "${this.profile.label}"`);
+        if (!rateLimited)
+            logError(e, `claude-usage: refresh failed for "${this.profile.label}"`);
     }
 
     // Clear any stale usage and show a muted "signed out" line. The account
@@ -1514,6 +1598,8 @@ class ProfileView {
         this._spend = null;
         this._dropSpendMeter();
         this._lastUsage = null;
+        this._lastProfile = null;
+        this._fetchedAt = 0;
 
         this._subtitle.text = 'Signed out';
         this._clearTier();
@@ -1536,6 +1622,8 @@ class ProfileView {
     // corresponding `this._x.destroy()` and cannot infer cascading, so each one
     // is destroyed explicitly.
     destroy() {
+        this._cacheCancellable?.cancel();
+        this._cacheCancellable = null;
         for (const meter of this._meters.values())
             meter.destroy();
         this._meters.clear();
@@ -1693,8 +1781,16 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         });
         this._applyVisibility();
         this._applyStyle();
-        for (const view of this._profileViews)
-            view.applyTierFromDisk(this._cancellable);
+        const cancellable = this._cancellable;
+        for (const view of this._profileViews) {
+            view.applyTierFromDisk(cancellable);
+            view.loadCached().then(() => {
+                if (cancellable.is_cancelled())
+                    return;
+                this._renderUpdatedAt();
+                this._scheduleCountdown();
+            }).catch(e => logError(e, 'claude-usage: could not show the cached usage'));
+        }
         this._refresh(true);
         this._startTimer();
     }
@@ -1771,17 +1867,20 @@ class ClaudeUsageIndicator extends PanelMenu.Button {
         });
     }
 
-    // One shared timestamp for the whole popup. Every profile refreshes in the
-    // same cycle, so this reports the cycle: the time when at least one profile
-    // updated, "Update failed" when every profile that could have fetched
-    // failed, and nothing at all when they are simply all signed out.
+    // One shared timestamp for the whole popup: when the oldest usage on
+    // screen was fetched (which is not now for usage held through a 429 or
+    // kept from an earlier session), "Update failed" when every profile that
+    // could have fetched failed with nothing to show, and nothing at all when
+    // they are simply all signed out.
     _renderUpdatedAt() {
         if (!this._updated)
             return;
         const results = this._profileViews.map(v => v.lastResult);
-        if (results.includes('ok')) {
-            const now = GLib.DateTime.new_now_local();
-            this._updated.text = `Updated ${now.format('%H:%M:%S')}`;
+        const fetched = this._profileViews
+            .filter(v => v.lastResult === 'ok' && v.fetchedAt > 0)
+            .map(v => v.fetchedAt);
+        if (fetched.length) {
+            this._updated.text = `Updated ${clockText(Math.min(...fetched), true)}`;
         } else if (results.includes('error')) {
             this._updated.text = 'Update failed';
         } else {

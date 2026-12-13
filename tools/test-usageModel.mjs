@@ -8,6 +8,7 @@ import {
     selectPanelWindows, windowTag, migratePanelWindows, groupPanelWindows, tierIconName,
     shownPercent, pacePercent, shownPace, PANEL_SELECTORS, TIER_ICONS,
     usageFileProblem, USAGE_FILE_MAX_AGE_MS,
+    nextBackoffMs, RATE_LIMIT_MIN_MS, RATE_LIMIT_MAX_MS, profileSnapshot, expirePassedWindows,
 } from '../src/lib/usageModel.js';
 
 let passed = 0;
@@ -418,6 +419,51 @@ test('usageFileProblem falls back to the modification time without fetched_at', 
     assert.match(usageFileProblem({fetched_at: oldFetch, limits}, {now, modifiedAt: minutesAgo(1)}), /stale \(last updated 45 min ago\)/);
     const newFetch = new Date(minutesAgo(5)).toISOString();
     assert.equal(usageFileProblem({fetched_at: newFetch, limits}, {now, modifiedAt: minutesAgo(45)}), null);
+});
+
+test('nextBackoffMs doubles from the minimum up to the maximum', () => {
+    assert.equal(nextBackoffMs(0), RATE_LIMIT_MIN_MS);
+    assert.equal(nextBackoffMs(RATE_LIMIT_MIN_MS), 2 * RATE_LIMIT_MIN_MS);
+    assert.equal(nextBackoffMs(4 * RATE_LIMIT_MIN_MS), 8 * RATE_LIMIT_MIN_MS);
+    assert.equal(nextBackoffMs(RATE_LIMIT_MAX_MS), RATE_LIMIT_MAX_MS);
+    // A Retry-After asking for longer wins, but not past the maximum; a
+    // shorter one (or 0, as the API sometimes sends) does not shorten it.
+    assert.equal(nextBackoffMs(0, 600), 600 * 1000);
+    assert.equal(nextBackoffMs(0, 30), RATE_LIMIT_MIN_MS);
+    assert.equal(nextBackoffMs(0, 0), RATE_LIMIT_MIN_MS);
+    assert.equal(nextBackoffMs(0, 99999), RATE_LIMIT_MAX_MS);
+    assert.equal(nextBackoffMs(0, 'soon'), RATE_LIMIT_MIN_MS);
+});
+
+test('profileSnapshot keeps only what the popup reads', () => {
+    const snap = profileSnapshot({
+        account: {uuid: 'u', email_address: 'a@b.c', display_name: 'Ann', has_claude_max: true},
+        organization: {uuid: 'o', organization_type: 'claude_max', rate_limit_tier: 'default_claude_max_5x', subscription_status: 'active'},
+        application: {name: 'Claude', slug: 'claude'},
+    });
+    assert.deepEqual(snap, {
+        account: {display_name: 'Ann', full_name: null, has_claude_max: true, has_claude_pro: false},
+        application: {name: 'Claude'},
+        organization: {organization_type: 'claude_max', rate_limit_tier: 'default_claude_max_5x', subscription_status: 'active'},
+    });
+    assert.ok(!JSON.stringify(snap).includes('a@b.c'));
+    assert.equal(profileSnapshot(null), null);
+    assert.equal(profileSnapshot({organization: {}}), null);
+});
+
+test('expirePassedWindows blanks only windows whose reset has passed', () => {
+    const now = Date.parse('2026-12-01T12:00:00Z');
+    const windows = [
+        {key: 'a', utilization: 90, apiLevel: 'crit', resetsAt: '2026-12-01T11:00:00Z'},
+        {key: 'b', utilization: 40, apiLevel: 'ok', resetsAt: '2026-12-02T11:00:00Z'},
+        {key: 'c', utilization: 10, apiLevel: 'ok', resetsAt: null},
+    ];
+    const out = expirePassedWindows(windows, now);
+    assert.equal(out[0].utilization, null);
+    assert.equal(out[0].apiLevel, 'ok');
+    assert.equal(out[1], windows[1]);
+    assert.equal(out[2], windows[2]);
+    assert.equal(windows[0].utilization, 90);
 });
 
 console.log(`\n${passed} tests passed`);
